@@ -216,8 +216,18 @@ class PluginEscalationTicketFlow extends CommonDBTM {
     }
 
     $fup = new ITILFollowup();
-    // Acompanhamento automático: não pode reabrir chamado solucionado (sessão pode ser a do requerente)
-    $fup->add(['itemtype' => 'Ticket', 'items_id' => $tf->fields['tickets_id'], 'content' => $msg, 'is_private' => 0, '_no_reopen' => true]);
+    // Acompanhamento automático: não pode reabrir chamado solucionado (sessão pode ser a do requerente).
+    // Sem autor (users_id = 0): no GLPI 11, acompanhamento público de quem tem a preferência
+    // "atribuir-me ao adicionar acompanhamento" chama Ticket::assignToMe e o aprovador
+    // (dono da sessão) virava técnico atribuído do chamado.
+    $fup->add([
+      'itemtype'   => 'Ticket',
+      'items_id'   => $tf->fields['tickets_id'],
+      'users_id'   => 0,
+      'content'    => $msg,
+      'is_private' => 0,
+      '_no_reopen' => true,
+    ]);
 
     // Aprovado: sai de PENDENTE para NOVO. Reprovado/expirado: solucionado como cancelado.
     if ($final_status !== self::STATUS_APPROVED) {
@@ -372,6 +382,9 @@ class PluginEscalationTicketFlow extends CommonDBTM {
       'items_id'         => $ticket_id,
       'content'          => $reason,
       'solutiontypes_id' => (int) ($config['refused_solutiontypes_id'] ?? 0),
+      // GLPI 11: sem isso, a preferência "atribuir-me ao adicionar solução" atribui
+      // ao chamado quem reprovou (dono da sessão)
+      '_disable_auto_assign' => true,
     ];
 
     $done = array_merge(Ticket::getSolvedStatusArray(), Ticket::getClosedStatusArray());
