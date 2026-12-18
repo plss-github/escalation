@@ -199,6 +199,17 @@ class PluginEscalationTicketFlow extends CommonDBTM {
     $ticket = new Ticket();
     if (!$ticket->getFromDB($tf->fields['tickets_id'])) return;
 
+    if ($final_status !== self::STATUS_APPROVED) {
+      // Encerra as validações nativas ainda em espera: sem isso o aprovador ainda
+      // conseguia responder depois do prazo (ou depois da recusa de outro aprovador)
+      // e o chamado seguia como aprovado.
+      self::closeOpenValidations($ticket_flow_id, $final_status === self::STATUS_TIMED_OUT
+        ? __('Reprovação automática: o prazo do fluxo de aprovação expirou.', 'escalation')
+        : __('Encerrada: o fluxo de aprovação foi reprovado.', 'escalation'));
+      // Aprovação global "Recusada" antes de solucionar o chamado
+      self::syncTicketState((int) $tf->fields['tickets_id'], false);
+    }
+
     $flow = new PluginEscalationFlow();
     $flow_name = $flow->getFromDB($tf->fields['plugin_escalation_flows_id'])
       ? $flow->fields['name']
@@ -321,9 +332,15 @@ class PluginEscalationTicketFlow extends CommonDBTM {
     $awaiting = self::isAwaitingApproval($ticket_id);
     $input    = ['id' => $ticket_id];
 
-    $global = $awaiting
-      ? CommonITILValidation::WAITING
-      : TicketValidation::computeValidationStatus($ticket);
+    // Fluxo reprovado (ou expirado) deixa o chamado reprovado, mesmo que etapas
+    // anteriores tenham sido aceitas (o cálculo nativo daria "Aprovada").
+    if (self::hasRefusedFlow($ticket_id)) {
+      $global = CommonITILValidation::REFUSED;
+    } elseif ($awaiting) {
+      $global = CommonITILValidation::WAITING;
+    } else {
+      $global = TicketValidation::computeValidationStatus($ticket);
+    }
     if ((int) $ticket->fields['global_validation'] !== $global) {
       $input['global_validation']    = $global;
       $input['_from_itilvalidation'] = true;
@@ -355,6 +372,168 @@ class PluginEscalationTicketFlow extends CommonDBTM {
     }
     if ($cancel) {
       self::cancelTicket($ticket_id, __('Chamado cancelado: aprovação recusada.', 'escalation'));
+    }
+  }
+
+  /**
+   * O chamado tem fluxo encerrado por reprovação (manual ou automática)?
+   */
+  static function hasRefusedFlow(int $ticket_id): bool {
+    return countElementsInTable(self::getTable(), [
+      'tickets_id' => $ticket_id,
+      'status'     => [self::STATUS_REJECTED, self::STATUS_TIMED_OUT],
+    ]) > 0;
+  }
+
+  /**
+   * Aprovadores registrados em todas as etapas de um fluxo do chamado.
+   *
+   * @return int[]
+   */
+  private static function getFlowApproverIds(int $ticket_flow_id): array {
+    global $DB;
+    $rows = $DB->request([
+      'SELECT'     => ['a.users_id'],
+      'FROM'       => 'glpi_plugin_escalation_ticketstepapprovers AS a',
+      'INNER JOIN' => [
+        PluginEscalationTicketStep::getTable() . ' AS ts' => [
+          'ON' => ['a' => 'plugin_escalation_ticketsteps_id', 'ts' => 'id'],
+        ],
+      ],
+      'WHERE'      => ['ts.plugin_escalation_ticketflows_id' => $ticket_flow_id],
+    ]);
+    $ids = [];
+    foreach ($rows as $row) {
+      $ids[] = (int) $row['users_id'];
+    }
+    return array_values(array_unique(array_filter($ids)));
+  }
+
+  /**
+   * Critério das validações do chamado destinadas aos usuários informados.
+   */
+  private static function validationTargetCriteria(int $ticket_id, array $user_ids): array {
+    $where = ['tickets_id' => $ticket_id];
+    if (self::isGlpi10()) {
+      $where['users_id_validate'] = $user_ids;
+    } else {
+      $where['itemtype_target'] = 'User';
+      $where['items_id_target'] = $user_ids;
+    }
+    return $where;
+  }
+
+  /**
+   * Recusa as validações nativas ainda em espera dos aprovadores do fluxo.
+   * Update direto (sem hooks) para não reentrar em validationUpdated.
+   *
+   * @return int quantidade de validações encerradas
+   */
+  static function closeOpenValidations(int $ticket_flow_id, string $comment): int {
+    global $DB;
+
+    $tf = new self();
+    if (!$tf->getFromDB($ticket_flow_id)) return 0;
+
+    $approvers = self::getFlowApproverIds($ticket_flow_id);
+    if (empty($approvers)) return 0;
+
+    $where = self::validationTargetCriteria((int) $tf->fields['tickets_id'], $approvers);
+    $where['status'] = CommonITILValidation::WAITING;
+    // SELECT + UPDATE por PK (evita travar validações de outros chamados, ver processValidationAnswer)
+    $ids = [];
+    foreach ($DB->request(['SELECT' => ['id'], 'FROM' => TicketValidation::getTable(), 'WHERE' => $where]) as $row) {
+      $ids[] = (int) $row['id'];
+    }
+    if (empty($ids)) return 0;
+
+    $DB->update(TicketValidation::getTable(), [
+      'status'             => CommonITILValidation::REFUSED,
+      'comment_validation' => $comment,
+      'validation_date'    => $_SESSION['glpi_currenttime'] ?? date('Y-m-d H:i:s'),
+    ], ['id' => $ids]);
+    return count($ids);
+  }
+
+  /**
+   * A validação pertence a um fluxo já encerrado por reprovação/expiração?
+   * Nesse caso não pode mais ser respondida.
+   */
+  static function isValidationLocked(array $validation_fields): bool {
+    global $DB;
+
+    $ticket_id = (int) ($validation_fields['tickets_id'] ?? 0);
+    if ($ticket_id <= 0 || !self::hasRefusedFlow($ticket_id)) return false;
+
+    if (self::isGlpi10()) {
+      $user_id = (int) ($validation_fields['users_id_validate'] ?? 0);
+    } else {
+      if (($validation_fields['itemtype_target'] ?? '') !== 'User') return false;
+      $user_id = (int) ($validation_fields['items_id_target'] ?? 0);
+    }
+    if ($user_id <= 0) return false;
+
+    $flows = $DB->request([
+      'SELECT' => ['id'],
+      'FROM'   => self::getTable(),
+      'WHERE'  => [
+        'tickets_id' => $ticket_id,
+        'status'     => [self::STATUS_REJECTED, self::STATUS_TIMED_OUT],
+      ],
+    ]);
+    foreach ($flows as $tf) {
+      if (in_array($user_id, self::getFlowApproverIds((int) $tf['id']), true)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Hook pre_item_update de TicketValidation: recusa respostas tardias a
+   * validações de um fluxo já reprovado/expirado.
+   */
+  static function preValidationUpdate(CommonDBTM $item): void {
+    if (!$item instanceof TicketValidation || !is_array($item->input ?? null)) return;
+    if (!array_key_exists('status', $item->input)) return;
+    if ((int) $item->input['status'] === (int) ($item->fields['status'] ?? -1)) return;
+    if (!self::isValidationLocked($item->fields)) return;
+
+    $item->input = false;
+    Session::addMessageAfterRedirect(
+      __('Esta aprovação não pode mais ser respondida: o fluxo de aprovação foi encerrado (reprovado ou expirado).', 'escalation'),
+      false,
+      ERROR
+    );
+  }
+
+  /**
+   * Corrige fluxos já encerrados por reprovação/expiração antes desta versão:
+   * recusa validações que ficaram em espera e marca o chamado como reprovado.
+   * Não muda o status do chamado. Executado na instalação/atualização.
+   */
+  static function repairClosedFlows(): void {
+    global $DB;
+
+    if (!$DB->tableExists(self::getTable())) return;
+
+    $flows = $DB->request([
+      'SELECT' => ['id', 'tickets_id', 'status'],
+      'FROM'   => self::getTable(),
+      'WHERE'  => ['status' => [self::STATUS_REJECTED, self::STATUS_TIMED_OUT]],
+    ]);
+    $tickets = [];
+    foreach ($flows as $tf) {
+      self::closeOpenValidations((int) $tf['id'], (int) $tf['status'] === self::STATUS_TIMED_OUT
+        ? __('Reprovação automática: o prazo do fluxo de aprovação expirou.', 'escalation')
+        : __('Encerrada: o fluxo de aprovação foi reprovado.', 'escalation'));
+      $tickets[(int) $tf['tickets_id']] = true;
+    }
+    if (!empty($tickets)) {
+      $DB->update(Ticket::getTable(), ['global_validation' => CommonITILValidation::REFUSED], [
+        'id'                => array_keys($tickets),
+        'global_validation' => ['<>', CommonITILValidation::REFUSED],
+      ]);
     }
   }
 

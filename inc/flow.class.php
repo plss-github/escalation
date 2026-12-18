@@ -340,7 +340,14 @@ class PluginEscalationFlow extends CommonDBTM {
     // etapas seguintes por vir, e regras/notificações liberam o chamado antes da
     // hora. Enquanto houver etapa aguardando resposta, mantém "Em espera".
     if (!is_array($ticket->input ?? null) || empty($ticket->input['_from_itilvalidation'])) return;
-    if ((int) ($ticket->input['global_validation'] ?? -1) !== CommonITILValidation::ACCEPTED) return;
+    if (!array_key_exists('global_validation', $ticket->input)) return;
+    // Fluxo reprovado/expirado: o chamado continua reprovado, mesmo que o GLPI
+    // recalcule a aprovação global a partir de validações aceitas em etapas anteriores.
+    if (PluginEscalationTicketFlow::hasRefusedFlow((int) $ticket->getID())) {
+      $ticket->input['global_validation'] = CommonITILValidation::REFUSED;
+      return;
+    }
+    if ((int) $ticket->input['global_validation'] !== CommonITILValidation::ACCEPTED) return;
     if (PluginEscalationTicketFlow::isAwaitingApproval((int) $ticket->getID())) {
       $ticket->input['global_validation'] = CommonITILValidation::WAITING;
     }

@@ -40,9 +40,13 @@ function plugin_escalation_install() {
   // Inicializa valores padrão das configurações globais do plugin
   PluginEscalationConfig::setDefaults();
 
+  // Fluxos encerrados antes da 1.3.2 deixavam validações em espera: recusa-as
+  PluginEscalationTicketFlow::repairClosedFlows();
+
   // Registra a tarefa de cron para verificar timeouts de aprovação.
   // MODE_INTERNAL = executado pelo agendador interno do GLPI (sem cron externo necessário).
-  // STATE_DISABLE = desativado por padrão; o admin habilita em Configuração > Ações automáticas.
+  // STATE_WAITING = ativa por padrão (sem ela a reprovação automática não acontece).
+  // register() não altera uma tarefa já existente: o estado escolhido pelo admin é mantido.
   CronTask::register(
     'PluginEscalationTicketFlow',
     'checktimeouts',
@@ -50,7 +54,7 @@ function plugin_escalation_install() {
     [
       'comment' => 'Verifica timeouts de etapas e fluxos de aprovação pendentes',
       'mode'    => CronTask::MODE_INTERNAL,
-      'state'   => CronTask::STATE_DISABLE,
+      'state'   => CronTask::STATE_WAITING,
     ]
   );
 
